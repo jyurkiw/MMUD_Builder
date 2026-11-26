@@ -42,3 +42,7 @@ The first build compiles Bevy and takes a few minutes.
 The top bar sets the start room and depth, the labels (room numbers or names) and whether to
 isolate the selected room's level. The left panel lists the rooms walked; the right panel
 shows the selection.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

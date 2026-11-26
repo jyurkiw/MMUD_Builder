@@ -4,6 +4,7 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.100.0"
 publish = false
+license = "MIT"
 description = "A world editor for silvermere (MajorMUD 1.11p in Rust): a 3D map of rooms and exits"
 
 [dependencies]
