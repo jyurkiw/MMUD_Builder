@@ -1,0 +1,20 @@
+[package]
+name = "mmud-builder"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "A world editor for silvermere (MajorMUD 1.11p in Rust): a 3D map of rooms and exits"
+
+[dependencies]
+bevy = "0.20"
+bevy_egui = "0.43"
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Pinned by commit: the silvermere this editor reads and (later) compiles for.
+silvermere-types = { git = "https://github.com/jyurkiw/silvermere", rev = "8aebd91b52af66a1c4f77ab7c0458d1d1965bb7a" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
