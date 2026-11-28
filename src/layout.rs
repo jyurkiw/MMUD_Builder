@@ -1,14 +1,17 @@
-//! Grid positions for rooms that have none: each room goes one cell from the room that leads
-//! to it, in the exit's direction (up and down a level). Where MajorMUD's geometry doesn't
-//! close and the cell is taken, the room goes in the nearest free cell, and the exit is drawn
-//! as a misfit.
+//! Grid positions for stock rooms, which have none.
+//!
+//! A map's rooms are placed as they're first walked: each room one cell from the room it was
+//! reached from, in the exit's direction (up and down a level); where the geometry doesn't
+//! close and the cell is taken, the nearest free cell. Once placed a room keeps its cell, so
+//! walking further never moves what's already on screen, and the positions are saved per map
+//! ([`crate::cache`]). A room moved by hand is **pinned**: re-laying out a map leaves it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::math::IVec3;
 use silvermere_types::enums::Direction;
 
-use crate::data::{Key, World};
+use crate::data::{Atlas, Key};
 
 /// One cell in a direction: x east, y up, z south (north is -z).
 pub fn offset(d: Direction) -> IVec3 {
@@ -27,73 +30,181 @@ pub fn offset(d: Direction) -> IVec3 {
     }
 }
 
-pub fn place(world: &World) -> HashMap<Key, IVec3> {
-    let mut pos: HashMap<Key, IVec3> = HashMap::new();
-    let mut taken: HashMap<IVec3, Key> = HashMap::new();
-    for &key in &world.order {
-        let want = if key == world.start {
-            IVec3::ZERO
-        } else {
-            desired(world, &pos, key).unwrap_or(IVec3::ZERO)
-        };
-        let cell = nearest_free(&taken, want);
-        pos.insert(key, cell);
-        taken.insert(cell, key);
-    }
-    pos
+/// One map's positions.
+#[derive(Default, Clone)]
+pub struct MapLayout {
+    pub pos: HashMap<u32, IVec3>,
+    taken: HashMap<IVec3, u32>,
+    pub pinned: HashSet<u32>,
+    /// Changed since it was last saved.
+    pub dirty: bool,
 }
 
-/// Where a placed neighbour says the room should be: through the neighbour's exit to it, or
-/// back along the room's own exit to the neighbour.
-fn desired(world: &World, pos: &HashMap<Key, IVec3>, key: Key) -> Option<IVec3> {
-    for placed in &world.order {
-        let Some(&p) = pos.get(placed) else { continue };
-        if let Some(e) = world.rooms[placed].exits.iter().find(|e| e.target == key) {
-            return Some(p + offset(e.dir));
+impl MapLayout {
+    pub fn from_parts(pos: HashMap<u32, IVec3>, pinned: HashSet<u32>) -> Self {
+        let taken = pos.iter().map(|(r, c)| (*c, *r)).collect();
+        MapLayout {
+            pos,
+            taken,
+            pinned,
+            dirty: false,
         }
     }
-    let room = &world.rooms[&key];
-    room.exits
-        .iter()
-        .find_map(|e| pos.get(&e.target).map(|&p| p - offset(e.dir)))
-}
 
-/// The free cell closest to `want`, preferring its own level.
-fn nearest_free(taken: &HashMap<IVec3, Key>, want: IVec3) -> IVec3 {
-    if !taken.contains_key(&want) {
-        return want;
+    fn put(&mut self, room: u32, cell: IVec3) {
+        if let Some(old) = self.pos.insert(room, cell) {
+            self.taken.remove(&old);
+        }
+        self.taken.insert(cell, room);
+        self.dirty = true;
     }
-    for r in 1..=12i32 {
-        let mut best: Option<(i32, IVec3)> = None;
-        for dy in -r..=r {
-            for dz in -r..=r {
-                for dx in -r..=r {
-                    if dx.abs().max(dy.abs()).max(dz.abs()) != r {
-                        continue;
-                    }
-                    let c = want + IVec3::new(dx, dy, dz);
-                    if taken.contains_key(&c) {
-                        continue;
-                    }
-                    // a level away costs more than a step sideways
-                    let cost = dx * dx + dz * dz + 4 * dy * dy;
-                    if best.is_none_or(|(b, _)| cost < b) {
-                        best = Some((cost, c));
+
+    /// Moves `room` to `cell` by hand, swapping with whatever is there, and pins it.
+    pub fn move_to(&mut self, room: u32, cell: IVec3) {
+        let Some(&from) = self.pos.get(&room) else {
+            return;
+        };
+        if from == cell {
+            return;
+        }
+        if let Some(&other) = self.taken.get(&cell) {
+            self.taken.remove(&cell);
+            self.taken.insert(from, other);
+            self.pos.insert(other, from);
+        } else {
+            self.taken.remove(&from);
+        }
+        self.taken.insert(cell, room);
+        self.pos.insert(room, cell);
+        self.pinned.insert(room);
+        self.dirty = true;
+    }
+
+    /// Forgets every position but the pinned ones.
+    pub fn clear_unpinned(&mut self) {
+        let pinned = &self.pinned;
+        self.pos.retain(|r, _| pinned.contains(r));
+        self.taken = self.pos.iter().map(|(r, c)| (*c, *r)).collect();
+        self.dirty = true;
+    }
+
+    /// The free cell closest to `want`, preferring its own level.
+    fn nearest_free(&self, want: IVec3) -> IVec3 {
+        if !self.taken.contains_key(&want) {
+            return want;
+        }
+        for r in 1..=24i32 {
+            let mut best: Option<(i32, IVec3)> = None;
+            for dy in -r..=r {
+                for dz in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()).max(dz.abs()) != r {
+                            continue;
+                        }
+                        let c = want + IVec3::new(dx, dy, dz);
+                        if self.taken.contains_key(&c) {
+                            continue;
+                        }
+                        // a level away costs more than a step sideways
+                        let cost = dx * dx + dz * dz + 4 * dy * dy;
+                        if best.is_none_or(|(b, _)| cost < b) {
+                            best = Some((cost, c));
+                        }
                     }
                 }
             }
+            if let Some((_, c)) = best {
+                return c;
+            }
         }
-        if let Some((_, c)) = best {
-            return c;
+        want
+    }
+
+    /// A cell for a room joined to nothing placed: clear of everything on the map.
+    fn island(&self) -> IVec3 {
+        match self.pos.values().map(|c| c.x).max() {
+            None => IVec3::ZERO,
+            Some(x) => IVec3::new(x + 6, 0, 0),
         }
     }
-    want
+}
+
+/// A room in the window around the centre.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown {
+    pub key: Key,
+    /// Steps from the centre.
+    pub depth: u32,
+    /// One step past the window: drawn, but its own exits aren't walked.
+    pub edge: bool,
+}
+
+/// The neighbours of a room on its own map, either way: (neighbour, its cell offset from
+/// the room).
+fn neighbours(atlas: &Atlas, k: Key) -> Vec<(Key, IVec3)> {
+    let mut out = Vec::new();
+    if let Some(r) = atlas.room(k) {
+        for e in &r.exits {
+            if e.target.map == k.map && e.target != k {
+                out.push((e.target, offset(e.dir)));
+            }
+        }
+    }
+    for (from, i) in atlas.entrances.get(&k).into_iter().flatten() {
+        if from.map == k.map
+            && *from != k
+            && let Some(e) = atlas.room(*from).and_then(|r| r.exits.get(*i))
+        {
+            out.push((*from, -offset(e.dir)));
+        }
+    }
+    out
+}
+
+/// Walks `radius` steps from `center` (exits either way, on its map), placing every room
+/// that has no cell yet, and returns the rooms in the window.
+pub fn window(atlas: &Atlas, layout: &mut MapLayout, center: Key, radius: u32) -> Vec<Shown> {
+    let mut shown = Vec::new();
+    if atlas.room(center).is_none() {
+        return shown;
+    }
+    if !layout.pos.contains_key(&center.room) {
+        let cell = layout.island();
+        let cell = layout.nearest_free(cell);
+        layout.put(center.room, cell);
+    }
+    let mut seen = HashSet::from([center]);
+    let mut queue = VecDeque::from([(center, 0u32)]);
+    while let Some((k, d)) = queue.pop_front() {
+        let edge = d > radius;
+        shown.push(Shown {
+            key: k,
+            depth: d,
+            edge,
+        });
+        if edge {
+            continue;
+        }
+        let here = layout.pos[&k.room];
+        for (n, off) in neighbours(atlas, k) {
+            if !atlas.rooms.contains_key(&n) || !seen.insert(n) {
+                continue;
+            }
+            if !layout.pos.contains_key(&n.room) {
+                let cell = layout.nearest_free(here + off);
+                layout.put(n.room, cell);
+            }
+            queue.push_back((n, d + 1));
+        }
+    }
+    shown
 }
 
 /// Whether an exit is drawn where its direction says: the target one cell that way.
-pub fn fits(pos: &HashMap<Key, IVec3>, from: Key, d: Direction, to: Key) -> bool {
-    match (pos.get(&from), pos.get(&to)) {
-        (Some(&a), Some(&b)) => b - a == offset(d),
-        _ => false,
-    }
+pub fn fits(layout: &MapLayout, from: Key, d: Direction, to: Key) -> bool {
+    from.map == to.map
+        && match (layout.pos.get(&from.room), layout.pos.get(&to.room)) {
+            (Some(&a), Some(&b)) => b - a == offset(d),
+            _ => false,
+        }
 }

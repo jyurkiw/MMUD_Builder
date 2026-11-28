@@ -11,8 +11,10 @@ description = "A world editor for silvermere (MajorMUD 1.11p in Rust): a 3D map 
 bevy = "0.20"
 bevy_egui = "0.43"
 rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 # Pinned by commit: the silvermere this editor reads and (later) compiles for.
 silvermere-types = { git = "https://github.com/jyurkiw/silvermere", rev = "8aebd91b52af66a1c4f77ab7c0458d1d1965bb7a" }
+toml = "1.2.3"
 
 [profile.dev]
 opt-level = 1

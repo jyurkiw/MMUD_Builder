@@ -3982,7 +3982,9 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "rusqlite",
+ "serde",
  "silvermere-types",
+ "toml",
 ]
 
 [[package]]

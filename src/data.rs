@@ -1,12 +1,13 @@
-//! Rooms read from a silvermere database, opened read-only.
+//! The world as read from a silvermere database, opened read-only.
 //!
-//! The walk starts at one room and follows exits breadth-first for `depth` steps. The rooms
-//! one step past the edge are loaded too, marked `frontier`, so every drawn exit has a room
-//! at its end.
+//! Every room of every map is read once at start (the stock world is about 27,000 rooms),
+//! with its exits, so walking and searching never touch the database again. A room's script
+//! text is read when the room is selected.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use silvermere_types::enums::{Direction, ExitType, RoomType};
 
 /// A room key: map and room number.
@@ -23,13 +24,19 @@ impl std::fmt::Display for Key {
 }
 
 impl Key {
-    /// `"1/2140"`.
-    pub fn parse(s: &str) -> Option<Key> {
-        let (m, r) = s.trim().split_once('/')?;
-        Some(Key {
-            map: m.trim().parse().ok()?,
-            room: r.trim().parse().ok()?,
-        })
+    /// `"1/297"`, as the game's `/room` prints it; or `"297"`, a room on `map`.
+    pub fn parse(s: &str, map: u32) -> Option<Key> {
+        let s = s.trim();
+        match s.split_once('/') {
+            Some((m, r)) => Some(Key {
+                map: m.trim().parse().ok()?,
+                room: r.trim().parse().ok()?,
+            }),
+            None => Some(Key {
+                map,
+                room: s.parse().ok()?,
+            }),
+        }
     }
 }
 
@@ -37,7 +44,7 @@ impl Key {
 #[derive(Debug, Clone)]
 pub struct ExitRow {
     pub dir: Direction,
-    /// A room on the same map.
+    /// The room it leads to: on the same map, or on map `par1` for a Map Change.
     pub target: Key,
     pub kind: ExitType,
     pub par: [i64; 4],
@@ -50,143 +57,234 @@ pub struct Room {
     pub desc: Vec<String>,
     pub room_type: RoomType,
     pub light: i64,
-    pub shop: Option<(i64, String)>,
-    pub specmon: Option<(i64, String)>,
-    pub script: Option<(i64, String)>,
+    pub shop: i64,
+    pub specmon: i64,
+    pub cmdtext: i64,
     pub max_monsters: i64,
     pub exits: Vec<ExitRow>,
-    /// Steps from the start room.
-    pub depth: u32,
-    /// Loaded only because an exit at the walk's edge leads here; its own exits aren't walked.
-    pub frontier: bool,
 }
 
-pub struct World {
-    pub start: Key,
+/// Every room, indexed for walking and searching.
+pub struct Atlas {
     pub rooms: HashMap<Key, Room>,
-    /// Rooms in the order the walk reached them.
-    pub order: Vec<Key>,
+    /// The rooms on each map, in number order.
+    pub maps: BTreeMap<u32, Vec<Key>>,
+    /// The exits leading into each room: (from, index into its exits).
+    pub entrances: HashMap<Key, Vec<(Key, usize)>>,
+    shops: HashMap<i64, String>,
+    monsters: HashMap<i64, String>,
+    db: Mutex<Connection>,
+    scripts: Mutex<HashMap<i64, String>>,
 }
 
-pub fn open(path: &str) -> rusqlite::Result<Connection> {
+fn open(path: &str) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
 }
 
-fn read_room(db: &Connection, key: Key) -> rusqlite::Result<Option<Room>> {
-    let row = db
-        .query_row(
-            "SELECT id, name, desc0, desc1, desc2, desc3, desc4, desc5, desc6, room_type, light,
-                    shopnum, specmon, cmdtext, maxmonsters
-             FROM rooms WHERE map = ?1 AND room = ?2",
-            (key.map, key.room),
-            |r| {
-                let desc: Vec<String> = (2..=8)
-                    .map(|i| r.get::<_, String>(i))
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    desc,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, i64>(14)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((id, name, mut desc, room_type, light, shop, specmon, cmdtext, max_monsters)) = row
-    else {
-        return Ok(None);
-    };
-    while desc.last().is_some_and(|l| l.trim().is_empty()) {
-        desc.pop();
-    }
-    let mut stmt = db.prepare_cached(
-        "SELECT slot, target, exit_type, par1, par2, par3, par4 FROM room_exits
-         WHERE room_id = ?1 AND target <> 0 ORDER BY slot",
-    )?;
-    let exits = stmt
-        .query_map([id], |r| {
-            Ok(ExitRow {
-                dir: Direction::from_code(r.get::<_, u16>(0)?),
-                target: Key {
-                    map: key.map,
-                    room: r.get(1)?,
-                },
-                kind: ExitType::from_code(r.get::<_, u16>(2)?),
-                par: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let named = |sql: &str, n: i64| -> rusqlite::Result<Option<(i64, String)>> {
-        if n == 0 {
-            return Ok(None);
-        }
-        let name: Option<String> = db.query_row(sql, [n], |r| r.get(0)).optional()?;
-        Ok(Some((n, name.unwrap_or_else(|| "(missing)".into()))))
-    };
-    let script = if cmdtext == 0 {
-        None
-    } else {
-        let mut stmt =
-            db.prepare_cached("SELECT text FROM text_blocks WHERE number = ?1 ORDER BY part")?;
-        let text: String = stmt
-            .query_map([cmdtext], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .concat();
-        Some((cmdtext, text))
-    };
-    Ok(Some(Room {
-        name,
-        desc,
-        room_type: RoomType::from_code(room_type as u16),
-        light,
-        shop: named("SELECT name FROM shops WHERE number = ?1", shop)?,
-        specmon: named("SELECT name FROM monsters WHERE number = ?1", specmon)?,
-        script,
-        max_monsters,
-        exits,
-        depth: 0,
-        frontier: false,
-    }))
+fn err(e: rusqlite::Error) -> String {
+    e.to_string()
 }
 
-/// Walks the exits from `start` for `depth` steps.
-pub fn walk(db: &Connection, start: Key, depth: u32) -> Result<World, String> {
-    let mut rooms = HashMap::new();
-    let mut order = Vec::new();
-    let mut queue = VecDeque::from([(start, 0u32)]);
-    while let Some((key, d)) = queue.pop_front() {
-        if rooms.contains_key(&key) {
-            continue;
-        }
-        let Some(mut room) = read_room(db, key).map_err(|e| e.to_string())? else {
-            if key == start {
-                return Err(format!("no room {key} in this database"));
+impl Atlas {
+    /// Reads every room of the database at `path`.
+    pub fn load(path: &str) -> Result<Atlas, String> {
+        let db = open(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut by_id: HashMap<i64, Key> = HashMap::new();
+        let mut rooms: HashMap<Key, Room> = HashMap::new();
+        {
+            let mut stmt = db
+                .prepare(
+                    "SELECT id, map, room, name, desc0, desc1, desc2, desc3, desc4, desc5, desc6,
+                            room_type, light, shopnum, specmon, cmdtext, maxmonsters
+                     FROM rooms",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let mut desc: Vec<String> = (4..=10)
+                        .map(|i| r.get::<_, String>(i))
+                        .collect::<rusqlite::Result<_>>()?;
+                    while desc.last().is_some_and(|l| l.trim().is_empty()) {
+                        desc.pop();
+                    }
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        Key {
+                            map: r.get(1)?,
+                            room: r.get(2)?,
+                        },
+                        Room {
+                            name: r.get(3)?,
+                            desc,
+                            room_type: RoomType::from_code(r.get::<_, u16>(11)?),
+                            light: r.get(12)?,
+                            shop: r.get(13)?,
+                            specmon: r.get(14)?,
+                            cmdtext: r.get(15)?,
+                            max_monsters: r.get(16)?,
+                            exits: Vec::new(),
+                        },
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (id, key, room) = row.map_err(err)?;
+                by_id.insert(id, key);
+                rooms.insert(key, room);
             }
-            continue;
-        };
-        room.depth = d;
-        room.frontier = d > depth;
-        if !room.frontier {
-            for e in &room.exits {
-                if !rooms.contains_key(&e.target) {
-                    queue.push_back((e.target, d + 1));
+        }
+        {
+            let mut stmt = db
+                .prepare(
+                    "SELECT room_id, slot, target, exit_type, par1, par2, par3, par4
+                     FROM room_exits WHERE target <> 0 ORDER BY room_id, slot",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, u16>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, u16>(3)?,
+                        [
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ],
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (id, slot, target, kind, par) = row.map_err(err)?;
+                let Some(&from) = by_id.get(&id) else { continue };
+                let kind = ExitType::from_code(kind);
+                let map = if kind == ExitType::MapChange {
+                    u32::try_from(par[0]).unwrap_or(from.map)
+                } else {
+                    from.map
+                };
+                if let Some(room) = rooms.get_mut(&from) {
+                    room.exits.push(ExitRow {
+                        dir: Direction::from_code(slot),
+                        target: Key { map, room: target },
+                        kind,
+                        par,
+                    });
                 }
             }
         }
-        order.push(key);
-        rooms.insert(key, room);
+        let names = |sql: &str| -> Result<HashMap<i64, String>, String> {
+            let mut stmt = db.prepare(sql).map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(err)
+        };
+        let shops = names("SELECT number, name FROM shops")?;
+        let monsters = names("SELECT number, name FROM monsters")?;
+
+        let mut maps: BTreeMap<u32, Vec<Key>> = BTreeMap::new();
+        let mut entrances: HashMap<Key, Vec<(Key, usize)>> = HashMap::new();
+        for (key, room) in &rooms {
+            maps.entry(key.map).or_default().push(*key);
+            for (i, e) in room.exits.iter().enumerate() {
+                entrances.entry(e.target).or_default().push((*key, i));
+            }
+        }
+        for keys in maps.values_mut() {
+            keys.sort();
+        }
+        for list in entrances.values_mut() {
+            list.sort();
+        }
+        Ok(Atlas {
+            rooms,
+            maps,
+            entrances,
+            shops,
+            monsters,
+            db: Mutex::new(db),
+            scripts: Mutex::new(HashMap::new()),
+        })
     }
-    Ok(World {
-        start,
-        rooms,
-        order,
-    })
+
+    pub fn room(&self, k: Key) -> Option<&Room> {
+        self.rooms.get(&k)
+    }
+
+    /// A text block's whole text (all its parts), read once and kept.
+    pub fn script(&self, number: i64) -> String {
+        if let Some(t) = self.scripts.lock().ok().and_then(|s| s.get(&number).cloned()) {
+            return t;
+        }
+        let text = self
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| {
+                let mut stmt = db
+                    .prepare_cached("SELECT text FROM text_blocks WHERE number = ?1 ORDER BY part")
+                    .ok()?;
+                let parts = stmt
+                    .query_map([number], |r| r.get::<_, String>(0))
+                    .ok()?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .ok()?;
+                Some(parts.concat())
+            })
+            .unwrap_or_default();
+        if let Ok(mut s) = self.scripts.lock() {
+            s.insert(number, text.clone());
+        }
+        text
+    }
+
+    /// The name of shop `n`.
+    pub fn shop_name(&self, n: i64) -> String {
+        self.shops
+            .get(&n)
+            .cloned()
+            .unwrap_or_else(|| "(missing)".into())
+    }
+
+    /// The name of monster `n`.
+    pub fn monster_name(&self, n: i64) -> String {
+        self.monsters
+            .get(&n)
+            .cloned()
+            .unwrap_or_else(|| "(missing)".into())
+    }
+
+    /// Rooms whose key or name contains `query` (ignoring case), at most `limit`.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<Key> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for keys in self.maps.values() {
+            for k in keys {
+                if k.to_string() == q || self.rooms[k].name.to_lowercase().contains(&q) {
+                    out.push(*k);
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `"1/297 Bank of Godfrey"`.
+    pub fn label(&self, k: Key) -> String {
+        match self.room(k) {
+            Some(r) => format!("{k} {}", r.name),
+            None => format!("{k} (no such room)"),
+        }
+    }
 }
