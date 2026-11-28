@@ -23,6 +23,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::picking::prelude::*;
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
+use bevy::window::PrimaryWindow;
 use bevy_egui::input::{egui_wants_any_keyboard_input, egui_wants_any_pointer_input};
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
@@ -346,19 +347,38 @@ fn setup(mut commands: Commands, mut egui_settings: ResMut<EguiGlobalSettings>) 
     ));
 }
 
+/// The camera follows the mouse only over the map: the wheel zooms when the pointer is over
+/// the map (over a panel it scrolls the panel), and a drag orbits or pans when it started
+/// over the map, wherever it goes after.
 fn orbit_input(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     mut orbit: ResMut<Orbit>,
-    cam: Single<&Transform, With<MapCamera>>,
+    cam: Single<(&Transform, &Camera), With<MapCamera>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut dragging: Local<bool>,
 ) {
+    let (cam, camera) = *cam;
+    let over_map = match (window.cursor_position(), camera.logical_viewport_rect()) {
+        (Some(p), Some(rect)) => rect.contains(p),
+        _ => false,
+    };
+    let drag_buttons = [MouseButton::Right, MouseButton::Middle];
+    if buttons.any_just_pressed(drag_buttons) {
+        *dragging = over_map;
+    }
+    if !buttons.any_pressed(drag_buttons) {
+        *dragging = false;
+    }
     let d = motion.delta;
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let pan =
         buttons.pressed(MouseButton::Middle) || (shift && buttons.pressed(MouseButton::Right));
-    if pan {
+    if !*dragging {
+        // no drag of the map's own
+    } else if pan {
         let by = (-cam.right() * d.x + cam.up() * d.y) * orbit.dist * 0.0015;
         orbit.target += by;
         orbit.focus += by;
@@ -370,7 +390,7 @@ fn orbit_input(
         MouseScrollUnit::Line => scroll.delta.y,
         MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
     };
-    if lines != 0.0 {
+    if lines != 0.0 && over_map {
         orbit.dist = (orbit.dist * (1.0 - lines * 0.1)).clamp(3.0, 600.0);
     }
 }
