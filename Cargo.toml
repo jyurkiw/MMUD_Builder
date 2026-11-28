@@ -12,8 +12,11 @@ bevy = "0.20"
 bevy_egui = "0.43"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-# Pinned by commit: the silvermere this editor reads and (later) compiles for.
-silvermere-types = { git = "https://github.com/jyurkiw/silvermere", rev = "8aebd91b52af66a1c4f77ab7c0458d1d1965bb7a" }
+# The silvermere this editor reads and compiles for. While silvermere's world compiler is on
+# its branch (feature/world-compiler) these are a checkout of it beside this repo; once it's
+# pushed they go back to a git dependency pinned by commit.
+silvermere-types = { path = "../silvermere-world/crates/silvermere-types" }
+silvermere-world = { path = "../silvermere-world/crates/silvermere-world" }
 toml = "1.2.3"
 
 [profile.dev]

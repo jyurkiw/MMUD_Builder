@@ -1,24 +1,31 @@
-//! MMUD_Builder: a world editor for silvermere. This is its map viewer: every room of a
-//! silvermere database on a 3D map, read-only, starting at the Bank of Godfrey (1/297).
+//! MMUD_Builder: a world editor for silvermere. Every room of a silvermere database on a 3D
+//! map, starting at the Bank of Godfrey (1/297), with the project's own rooms laid over it:
+//! dug from any room, edited in the side panel, compiled into silvermere's content and
+//! installed into a silvermere checkout.
 //!
 //! cargo run -- --db <copy of silvermere.db> [--start 1/297] [--radius 8] [--project .]
+//!               [--silvermere <a silvermere checkout>]
 //!
 //! Right-drag orbits, middle-drag (or shift + right-drag) pans, the wheel zooms, left-click
 //! selects, F frames the selection, Enter walks from it. Alt + arrows and Page Up / Page Down
-//! move the selected room by hand (which pins it).
+//! move the selected room by hand (which pins a stock room).
 
+mod build;
 mod cache;
 mod data;
+mod edit;
 mod layout;
+mod project;
 mod scene;
 mod ui;
+mod world;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bevy::camera::visibility::RenderLayers;
 use bevy::camera::CameraOutputMode;
+use bevy::camera::visibility::RenderLayers;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::picking::prelude::*;
 use bevy::prelude::*;
@@ -29,6 +36,8 @@ use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryE
 
 use data::{Atlas, Key};
 use layout::{MapLayout, Shown};
+use project::Project;
+use world::World;
 
 /// The room the viewer opens on: the Bank of Godfrey, Silvermere's bank.
 pub const SILVERMERE_BANK: Key = Key { map: 1, room: 297 };
@@ -46,6 +55,7 @@ struct Args {
     start: Key,
     radius: u32,
     project: PathBuf,
+    silvermere: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -53,6 +63,7 @@ fn args() -> Args {
     let mut start = SILVERMERE_BANK;
     let mut radius = 8;
     let mut project = PathBuf::from(".");
+    let mut silvermere = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +76,7 @@ fn args() -> Args {
             }
             "--radius" => radius = it.next().and_then(|r| r.parse().ok()).unwrap_or(radius),
             "--project" => project = it.next().map(PathBuf::from).unwrap_or(project),
+            "--silvermere" => silvermere = it.next().map(PathBuf::from),
             other => {
                 eprintln!("unknown argument `{other}`");
                 std::process::exit(2);
@@ -73,7 +85,8 @@ fn args() -> Args {
     }
     let Some(db) = db else {
         eprintln!(
-            "usage: mmud-builder --db <copy of silvermere.db> [--start 1/297] [--radius 8] [--project .]"
+            "usage: mmud-builder --db <copy of silvermere.db> [--start 1/297] [--radius 8] \
+             [--project .] [--silvermere <checkout>]"
         );
         std::process::exit(2);
     };
@@ -82,6 +95,7 @@ fn args() -> Args {
         start,
         radius,
         project,
+        silvermere,
     }
 }
 
@@ -95,17 +109,37 @@ fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!(
-        "{} rooms on {} maps",
-        atlas.rooms.len(),
-        atlas.maps.len()
-    );
-    let start = if atlas.room(a.start).is_some() {
-        a.start
-    } else {
-        eprintln!("no room {} in this database; starting at {SILVERMERE_BANK}", a.start);
-        SILVERMERE_BANK
+    eprintln!("{} rooms on {} maps", atlas.rooms.len(), atlas.maps.len());
+    let project = match Project::load(&a.project) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     };
+    eprintln!(
+        "{} project rooms in {} area files",
+        project.areas().map(|a| a.room.len()).sum::<usize>(),
+        project.areas.len()
+    );
+    let mut viewer = Viewer::new(
+        Arc::new(atlas),
+        project,
+        a.silvermere,
+        a.db,
+        a.project.join("layout"),
+        a.radius,
+    );
+    let start = viewer.world.resolve(a.start);
+    if viewer.world.room(start).is_none() {
+        eprintln!(
+            "no room {} in this database; starting at {SILVERMERE_BANK}",
+            a.start
+        );
+        viewer.go(SILVERMERE_BANK);
+    } else {
+        viewer.go(start);
+    }
 
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.07, 0.08, 0.10)))
@@ -117,13 +151,7 @@ fn main() {
             require_markers: true,
             ..default()
         })
-        .insert_resource(Viewer::new(
-            Arc::new(atlas),
-            a.db,
-            a.project.join("layout"),
-            start,
-            a.radius,
-        ))
+        .insert_resource(viewer)
         .insert_resource(Orbit::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -145,6 +173,7 @@ fn main() {
                 apply_orbit,
                 scene::style,
                 save_layouts,
+                autosave,
             )
                 .chain(),
         )
@@ -193,7 +222,19 @@ pub struct Link {
 
 #[derive(Resource)]
 pub struct Viewer {
+    /// The stock world, as the database has it.
     pub atlas: Arc<Atlas>,
+    /// The stock world with the project laid over it: what the map and panels show.
+    pub world: Arc<World>,
+    pub project: Project,
+    /// The silvermere checkout Install writes into, as typed.
+    pub silvermere: String,
+    /// The last compile's or install's outcome, shown until closed.
+    pub report: Option<build::Report>,
+    /// The forms' own state.
+    pub edit: edit::EditState,
+    /// Counts the project's changes, for saving a moment after the last.
+    pub edits: u64,
     pub db_path: String,
     pub layout_dir: PathBuf,
     pub layouts: HashMap<u32, MapLayout>,
@@ -214,23 +255,41 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    fn new(atlas: Arc<Atlas>, db_path: String, layout_dir: PathBuf, start: Key, radius: u32) -> Self {
+    fn new(
+        atlas: Arc<Atlas>,
+        project: Project,
+        silvermere: Option<PathBuf>,
+        db_path: String,
+        layout_dir: PathBuf,
+        radius: u32,
+    ) -> Self {
+        let silvermere = silvermere
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let claims = build::claims(&project, &silvermere);
+        let world = Arc::new(World::new(atlas.clone(), &project, &claims));
         Viewer {
             atlas,
+            world,
+            project,
+            silvermere,
+            report: None,
+            edit: edit::EditState::default(),
+            edits: 0,
             db_path,
             layout_dir,
             layouts: HashMap::new(),
-            center: start,
+            center: SILVERMERE_BANK,
             radius,
             rebuild: Some(Rebuild::Recenter),
             shown: Vec::new(),
             shown_at: HashMap::new(),
             links: Vec::new(),
-            selected: Some(Sel::Room(start)),
+            selected: None,
             hovered: None,
             labels: Labels::default(),
             isolate_level: false,
-            jump_text: start.to_string(),
+            jump_text: String::new(),
             search_text: String::new(),
             results: Vec::new(),
             status: None,
@@ -262,20 +321,37 @@ impl Viewer {
         }
     }
 
+    /// Lays the project over the stock world again after an edit. `map` when the map's
+    /// drawing changes too (an exit, a position, a kind), not just the panels.
+    pub fn changed(&mut self, map: bool) {
+        let claims = build::claims(&self.project, &self.silvermere);
+        self.world = Arc::new(World::new(self.atlas.clone(), &self.project, &claims));
+        self.edits += 1;
+        if map && self.rebuild.is_none() {
+            self.rebuild = Some(Rebuild::Redraw);
+        }
+    }
+
     /// Walks from `k`: it becomes the centre, and is selected.
     pub fn go(&mut self, k: Key) {
-        if self.atlas.room(k).is_none() {
+        let k = self.world.resolve(k);
+        if self.world.room(k).is_none() {
             self.status = Some(format!("no room {k} in this database"));
             return;
         }
         self.center = k;
         self.selected = Some(Sel::Room(k));
-        self.jump_text = k.to_string();
+        self.jump_text = if project::is_ours(k) {
+            self.world.short(k)
+        } else {
+            k.to_string()
+        };
         self.rebuild = Some(Rebuild::Recenter);
     }
 
     /// Selects `k`, walking from it when it isn't on screen.
     pub fn select(&mut self, k: Key, orbit: &mut Orbit) {
+        let k = self.world.resolve(k);
         if self.is_shown(k) {
             self.selected = Some(Sel::Room(k));
             if let Some(p) = self.world_pos(k) {
@@ -434,7 +510,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut v: ResMut<Viewer>, mut orbit: ResMu
         v.go(k);
         return;
     }
-    // moving a room by hand pins it
+    // moving a stock room by hand pins it; a project room's position is its own
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     let step = if alt && keys.just_pressed(KeyCode::ArrowUp) {
         IVec3::new(0, 0, -1)
@@ -451,13 +527,17 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut v: ResMut<Viewer>, mut orbit: ResMu
     } else {
         return;
     };
-    if let Some(cell) = v.cell(k)
-        && let Some(l) = v.layouts.get_mut(&k.map)
-    {
+    let Some(cell) = v.cell(k) else { return };
+    if project::is_ours(k) {
+        if let Some(r) = v.project.room_mut(k) {
+            r.at = (cell + step).to_array();
+        }
+        v.changed(true);
+    } else if let Some(l) = v.layouts.get_mut(&k.map) {
         l.move_to(k.room, cell + step);
-        orbit.target = cell_pos(cell + step);
         v.rebuild = Some(Rebuild::Redraw);
     }
+    orbit.target = cell_pos(cell + step);
 }
 
 /// Saves every layout that changed.
@@ -475,5 +555,28 @@ fn save_layouts(mut v: ResMut<Viewer>) {
     }
     if let Some(e) = failed {
         v.status = Some(format!("couldn't save the layout: {e}"));
+    }
+}
+
+/// Saves the project a second after its last change, and at once on Ctrl+S.
+fn autosave(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut v: ResMut<Viewer>,
+    mut seen: Local<u64>,
+    mut changed_at: Local<f64>,
+) {
+    let now = time.elapsed_secs_f64();
+    if v.edits != *seen {
+        *seen = v.edits;
+        *changed_at = now;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let at_once = ctrl && keys.just_pressed(KeyCode::KeyS);
+    if v.project.dirty()
+        && (at_once || now - *changed_at > 1.0)
+        && let Err(e) = v.project.save()
+    {
+        v.status = Some(format!("couldn't save the project: {e}"));
     }
 }

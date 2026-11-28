@@ -9,6 +9,8 @@ use silvermere_types::enums::{ExitType, RoomType};
 
 use crate::data::{Key, Room};
 use crate::layout::{self, offset};
+use crate::project::is_ours;
+use crate::world::World;
 use crate::{Link, Orbit, Rebuild, Sel, Viewer, cache, cell_pos};
 
 #[derive(Component)]
@@ -22,6 +24,8 @@ pub struct Pick(pub Sel);
 pub struct Look {
     mat: Handle<StandardMaterial>,
     base: Color,
+    /// One of the editor's rooms: it glows a little.
+    ours: bool,
 }
 
 pub fn room_color(r: &Room) -> Color {
@@ -43,9 +47,7 @@ pub fn kind_color(k: ExitType, fits: bool) -> Color {
         ExitType::Normal => Color::srgb(0.95, 0.90, 0.30),
         ExitType::Key | ExitType::Door | ExitType::Gate => Color::srgb(0.95, 0.55, 0.20),
         ExitType::Hidden | ExitType::Spell => Color::srgb(0.50, 0.50, 0.95),
-        ExitType::Text | ExitType::Action | ExitType::RemoteAction => {
-            Color::srgb(0.30, 0.90, 0.60)
-        }
+        ExitType::Text | ExitType::Action | ExitType::RemoteAction => Color::srgb(0.30, 0.90, 0.60),
         ExitType::Class | ExitType::Race | ExitType::Level | ExitType::Alignment => {
             Color::srgb(0.95, 0.35, 0.65)
         }
@@ -62,7 +64,7 @@ impl Link {
 }
 
 /// The exit kind a pipe is coloured by: the first that isn't plain.
-fn link_kind(atlas: &crate::data::Atlas, l: &Link) -> ExitType {
+fn link_kind(atlas: &World, l: &Link) -> ExitType {
     l.exits
         .iter()
         .filter_map(|(f, i)| atlas.room(*f)?.exits.get(*i).map(|e| e.kind))
@@ -88,13 +90,26 @@ pub fn rebuild(
     let center = v.center;
     if !v.layouts.contains_key(&center.map) {
         let l = cache::load(&v.layout_dir, center.map).unwrap_or_else(|e| {
-            v.status = Some(format!("the saved layout couldn't be read ({e}); starting afresh"));
+            v.status = Some(format!(
+                "the saved layout couldn't be read ({e}); starting afresh"
+            ));
             Default::default()
         });
         v.layouts.insert(center.map, l);
     }
-    let atlas = v.atlas.clone();
+    let atlas = v.world.clone();
     let lay = v.layouts.get_mut(&center.map).expect("loaded above");
+    // the editor's rooms sit where they say
+    for a in v.project.areas() {
+        if a.area.map != center.map {
+            continue;
+        }
+        for r in &a.room {
+            if let Some(k) = v.project.key(&r.name) {
+                lay.fix(k.room, IVec3::from_array(r.at));
+            }
+        }
+    }
     let shown = layout::window(&atlas, lay, center, v.radius);
     let lay = &*lay;
 
@@ -103,7 +118,9 @@ pub fn rebuild(
     let mut pairs: BTreeMap<(Key, Key), Link> = BTreeMap::new();
     let mut away: Vec<(Key, usize)> = Vec::new();
     for s in &shown {
-        let Some(room) = atlas.room(s.key) else { continue };
+        let Some(room) = atlas.room(s.key) else {
+            continue;
+        };
         for (i, e) in room.exits.iter().enumerate() {
             if e.target.map != s.key.map {
                 away.push((s.key, i));
@@ -135,27 +152,32 @@ pub fn rebuild(
     let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
     let ball = meshes.add(Sphere::new(0.4));
     let stub_ball = meshes.add(Sphere::new(0.22));
-    let mut spawn = |commands: &mut Commands, sel: Sel, mesh: Handle<Mesh>, base: Color, tf: Transform| {
-        let mat = materials.add(StandardMaterial {
-            base_color: base,
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.7,
-            ..default()
-        });
-        commands
-            .spawn((
-                SceneItem,
-                Pick(sel),
-                Pickable::default(),
-                Mesh3d(mesh),
-                MeshMaterial3d(mat.clone()),
-                Look { mat, base },
-                tf,
-            ))
-            .observe(on_click)
-            .observe(on_over)
-            .observe(on_out);
-    };
+    let mut spawn =
+        |commands: &mut Commands, sel: Sel, mesh: Handle<Mesh>, base: Color, tf: Transform| {
+            let mat = materials.add(StandardMaterial {
+                base_color: base,
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.7,
+                ..default()
+            });
+            commands
+                .spawn((
+                    SceneItem,
+                    Pick(sel),
+                    Pickable::default(),
+                    Mesh3d(mesh),
+                    MeshMaterial3d(mat.clone()),
+                    Look {
+                        mat,
+                        base,
+                        ours: matches!(sel, Sel::Room(k) if is_ours(k)),
+                    },
+                    tf,
+                ))
+                .observe(on_click)
+                .observe(on_over)
+                .observe(on_out);
+        };
 
     for s in &shown {
         let (Some(room), Some(cell)) = (atlas.room(s.key), lay.pos.get(&s.key.room)) else {
@@ -204,7 +226,11 @@ pub fn rebuild(
             continue;
         };
         let dir = offset(e.dir).as_vec3();
-        let dir = if dir == Vec3::ZERO { Vec3::Y } else { dir.normalize() };
+        let dir = if dir == Vec3::ZERO {
+            Vec3::Y
+        } else {
+            dir.normalize()
+        };
         let from = cell_pos(c);
         let color = Color::srgb(1.0, 1.0, 1.0);
         spawn(
@@ -245,7 +271,12 @@ pub fn rebuild(
     v.links = links;
 }
 
-fn on_click(ev: On<PointerClick>, picks: Query<&Pick>, mut v: ResMut<Viewer>, mut orbit: ResMut<Orbit>) {
+fn on_click(
+    ev: On<PointerClick>,
+    picks: Query<&Pick>,
+    mut v: ResMut<Viewer>,
+    mut orbit: ResMut<Orbit>,
+) {
     if ev.button != PointerButton::Primary {
         return;
     }
@@ -282,20 +313,27 @@ pub fn style(
     items: Query<(&Pick, &Look)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let level = if v.isolate_level { v.selected_level() } else { None };
+    let level = if v.isolate_level {
+        v.selected_level()
+    } else {
+        None
+    };
     for (pick, look) in &items {
         let on_level = level.is_none_or(|y| match pick.0 {
             Sel::Room(k) | Sel::Away(k, _) => v.cell(k).is_some_and(|c| c.y == y),
-            Sel::Link(i) => v
-                .links
-                .get(i)
-                .is_some_and(|l| [l.a, l.b].iter().any(|k| v.cell(*k).is_some_and(|c| c.y == y))),
+            Sel::Link(i) => v.links.get(i).is_some_and(|l| {
+                [l.a, l.b]
+                    .iter()
+                    .any(|k| v.cell(*k).is_some_and(|c| c.y == y))
+            }),
         });
         let color = look.base.with_alpha(if on_level { 1.0 } else { 0.10 });
         let emissive = if v.selected == Some(pick.0) {
             LinearRgba::rgb(0.9, 0.9, 0.9)
         } else if v.hovered == Some(pick.0) {
             LinearRgba::rgb(0.25, 0.25, 0.25)
+        } else if look.ours {
+            LinearRgba::rgb(0.22, 0.20, 0.08)
         } else {
             LinearRgba::BLACK
         };

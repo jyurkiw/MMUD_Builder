@@ -46,13 +46,16 @@ pub fn load(dir: &Path, map: u32) -> Result<MapLayout, String> {
 /// Writes `layout` as `map`'s file.
 pub fn save(dir: &Path, map: u32, layout: &MapLayout) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut pinned: Vec<u32> = layout.pinned.iter().copied().collect();
+    // the project's rooms keep their positions in their own files
+    let stock = |r: &u32| *r < crate::project::OURS;
+    let mut pinned: Vec<u32> = layout.pinned.iter().copied().filter(stock).collect();
     pinned.sort();
     let f = MapFile {
         pinned,
         rooms: layout
             .pos
             .iter()
+            .filter(|(r, _)| stock(r))
             .map(|(r, c)| (format!("{r:05}"), c.to_array()))
             .collect(),
     };

@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bevy::math::IVec3;
 use silvermere_types::enums::Direction;
 
-use crate::data::{Atlas, Key};
+use crate::data::Key;
+use crate::world::World;
 
 /// One cell in a direction: x east, y up, z south (north is -z).
 pub fn offset(d: Direction) -> IVec3 {
@@ -88,8 +89,36 @@ impl MapLayout {
         self.dirty = true;
     }
 
+    /// Puts a room where its own position says (a project room's `at`): whatever stood there
+    /// gives way and is placed again as it's next walked to.
+    pub fn fix(&mut self, room: u32, cell: IVec3) {
+        if self.pos.get(&room) == Some(&cell) {
+            return;
+        }
+        if let Some(&other) = self.taken.get(&cell)
+            && other != room
+        {
+            self.pos.remove(&other);
+            self.taken.remove(&cell);
+        }
+        self.put(room, cell);
+    }
+
+    /// Forgets a room's position (a deleted room).
+    pub fn forget(&mut self, room: u32) {
+        if let Some(c) = self.pos.remove(&room) {
+            self.taken.remove(&c);
+        }
+        self.pinned.remove(&room);
+    }
+
+    /// The room in a cell.
+    pub fn at(&self, cell: IVec3) -> Option<u32> {
+        self.taken.get(&cell).copied()
+    }
+
     /// The free cell closest to `want`, preferring its own level.
-    fn nearest_free(&self, want: IVec3) -> IVec3 {
+    pub fn nearest_free(&self, want: IVec3) -> IVec3 {
         if !self.taken.contains_key(&want) {
             return want;
         }
@@ -141,21 +170,21 @@ pub struct Shown {
 
 /// The neighbours of a room on its own map, either way: (neighbour, its cell offset from
 /// the room).
-fn neighbours(atlas: &Atlas, k: Key) -> Vec<(Key, IVec3)> {
+fn neighbours(world: &World, k: Key) -> Vec<(Key, IVec3)> {
     let mut out = Vec::new();
-    if let Some(r) = atlas.room(k) {
+    if let Some(r) = world.room(k) {
         for e in &r.exits {
             if e.target.map == k.map && e.target != k {
                 out.push((e.target, offset(e.dir)));
             }
         }
     }
-    for (from, i) in atlas.entrances.get(&k).into_iter().flatten() {
+    for (from, i) in world.entrances(k) {
         if from.map == k.map
-            && *from != k
-            && let Some(e) = atlas.room(*from).and_then(|r| r.exits.get(*i))
+            && from != k
+            && let Some(e) = world.room(from).and_then(|r| r.exits.get(i))
         {
-            out.push((*from, -offset(e.dir)));
+            out.push((from, -offset(e.dir)));
         }
     }
     out
@@ -163,9 +192,9 @@ fn neighbours(atlas: &Atlas, k: Key) -> Vec<(Key, IVec3)> {
 
 /// Walks `radius` steps from `center` (exits either way, on its map), placing every room
 /// that has no cell yet, and returns the rooms in the window.
-pub fn window(atlas: &Atlas, layout: &mut MapLayout, center: Key, radius: u32) -> Vec<Shown> {
+pub fn window(world: &World, layout: &mut MapLayout, center: Key, radius: u32) -> Vec<Shown> {
     let mut shown = Vec::new();
-    if atlas.room(center).is_none() {
+    if world.room(center).is_none() {
         return shown;
     }
     if !layout.pos.contains_key(&center.room) {
@@ -186,8 +215,8 @@ pub fn window(atlas: &Atlas, layout: &mut MapLayout, center: Key, radius: u32) -
             continue;
         }
         let here = layout.pos[&k.room];
-        for (n, off) in neighbours(atlas, k) {
-            if !atlas.rooms.contains_key(&n) || !seen.insert(n) {
+        for (n, off) in neighbours(world, k) {
+            if !world.contains(n) || !seen.insert(n) {
                 continue;
             }
             if !layout.pos.contains_key(&n.room) {

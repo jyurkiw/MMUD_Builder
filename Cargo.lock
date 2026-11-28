@@ -3984,6 +3984,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "silvermere-types",
+ "silvermere-world",
  "toml",
 ]
 
@@ -5271,12 +5272,21 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "silvermere-types"
 version = "0.1.18"
-source = "git+https://github.com/jyurkiw/silvermere?rev=8aebd91b52af66a1c4f77ab7c0458d1d1965bb7a#8aebd91b52af66a1c4f77ab7c0458d1d1965bb7a"
 dependencies = [
  "bitflags 2.13.2",
  "jiff",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "silvermere-world"
+version = "0.1.18"
+dependencies = [
+ "serde",
+ "silvermere-types",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

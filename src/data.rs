@@ -61,7 +61,24 @@ pub struct Room {
     pub specmon: i64,
     pub cmdtext: i64,
     pub max_monsters: i64,
+    /// The monster group its random monsters come from, and their level range.
+    pub mon_group: i64,
+    pub min_level: i64,
+    pub max_level: i64,
+    /// One known monster it makes instead of the group's.
+    pub gen_monster: i64,
     pub exits: Vec<ExitRow>,
+}
+
+/// A known monster, as the room form picks it.
+#[derive(Debug, Clone)]
+pub struct Monster {
+    pub name: String,
+    /// The group (`MonsterType` code) it spawns in.
+    pub montype: i64,
+    /// Its generation level, which a room's level range picks by.
+    pub genindex: i64,
+    pub level: i64,
 }
 
 /// Every room, indexed for walking and searching.
@@ -72,7 +89,7 @@ pub struct Atlas {
     /// The exits leading into each room: (from, index into its exits).
     pub entrances: HashMap<Key, Vec<(Key, usize)>>,
     shops: HashMap<i64, String>,
-    monsters: HashMap<i64, String>,
+    pub monsters: BTreeMap<i64, Monster>,
     db: Mutex<Connection>,
     scripts: Mutex<HashMap<i64, String>>,
 }
@@ -98,7 +115,8 @@ impl Atlas {
             let mut stmt = db
                 .prepare(
                     "SELECT id, map, room, name, desc0, desc1, desc2, desc3, desc4, desc5, desc6,
-                            room_type, light, shopnum, specmon, cmdtext, maxmonsters
+                            room_type, light, shopnum, specmon, cmdtext, maxmonsters,
+                            mongroup, minlevel, maxlevel, genmonster
                      FROM rooms",
                 )
                 .map_err(err)?;
@@ -125,6 +143,10 @@ impl Atlas {
                             specmon: r.get(14)?,
                             cmdtext: r.get(15)?,
                             max_monsters: r.get(16)?,
+                            mon_group: r.get(17)?,
+                            min_level: r.get(18)?,
+                            max_level: r.get(19)?,
+                            gen_monster: r.get(20)?,
                             exits: Vec::new(),
                         },
                     ))
@@ -161,7 +183,9 @@ impl Atlas {
                 .map_err(err)?;
             for row in rows {
                 let (id, slot, target, kind, par) = row.map_err(err)?;
-                let Some(&from) = by_id.get(&id) else { continue };
+                let Some(&from) = by_id.get(&id) else {
+                    continue;
+                };
                 let kind = ExitType::from_code(kind);
                 let map = if kind == ExitType::MapChange {
                     u32::try_from(par[0]).unwrap_or(from.map)
@@ -186,7 +210,26 @@ impl Atlas {
             rows.collect::<rusqlite::Result<_>>().map_err(err)
         };
         let shops = names("SELECT number, name FROM shops")?;
-        let monsters = names("SELECT number, name FROM monsters")?;
+        let monsters = {
+            let mut stmt = db
+                .prepare("SELECT number, name, montype, genindex, level FROM monsters")
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        Monster {
+                            name: r.get(1)?,
+                            montype: r.get(2)?,
+                            genindex: r.get(3)?,
+                            level: r.get(4)?,
+                        },
+                    ))
+                })
+                .map_err(err)?;
+            rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()
+                .map_err(err)?
+        };
 
         let mut maps: BTreeMap<u32, Vec<Key>> = BTreeMap::new();
         let mut entrances: HashMap<Key, Vec<(Key, usize)>> = HashMap::new();
@@ -219,7 +262,12 @@ impl Atlas {
 
     /// A text block's whole text (all its parts), read once and kept.
     pub fn script(&self, number: i64) -> String {
-        if let Some(t) = self.scripts.lock().ok().and_then(|s| s.get(&number).cloned()) {
+        if let Some(t) = self
+            .scripts
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&number).cloned())
+        {
             return t;
         }
         let text = self
@@ -256,7 +304,7 @@ impl Atlas {
     pub fn monster_name(&self, n: i64) -> String {
         self.monsters
             .get(&n)
-            .cloned()
+            .map(|m| m.name.clone())
             .unwrap_or_else(|| "(missing)".into())
     }
 
