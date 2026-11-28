@@ -11,7 +11,9 @@ rooms within a few exits:
 - rooms are cubes coloured by room type, darker when the room is dark; the project's own
   rooms glow a little;
 - exits are pipes coloured by exit kind, thinner when one-way;
-- an exit to another map is a white stub;
+- an exit to another map is a white stub and ball, labelled with where it goes; double-click
+  it to go there;
+- faint balls mark where the walk goes on; double-click one to step there;
 - up and down are real height.
 
 You can dig new rooms from any room, edit them, give them stock monsters, and compile and
@@ -34,7 +36,7 @@ cargo run -- --db path/to/copy-of-silvermere.db
 |---|---|---|
 | `--db` | (required) | The database to read |
 | `--start` | `1/297` | The room to open on, as `map/room`, the way the game's `/room` prints it |
-| `--radius` | `8` | How many exits to walk from the centre room |
+| `--radius` | `4` | How many exits to walk from the centre room |
 | `--project` | `.` | The project folder: `areas/` (the rooms you make), `layout/` (saved layouts), `build/` (the compiled file) |
 | `--silvermere` | (none) | The silvermere checkout **Install** writes into; it can also be typed in the top bar |
 
@@ -45,7 +47,7 @@ The first build compiles Bevy and takes a few minutes.
 | Input | Does |
 |---|---|
 | Left-click | Selects a room or an exit |
-| Double-click a room, Enter, or **Walk from here** | Walks from the room: it becomes the centre |
+| Double-click a room, Enter, or **Walk from here** | Walks from the room: it becomes the centre (double-click a map ball to go to the other map) |
 | Right-drag | Orbits |
 | Middle-drag, or Shift + right-drag | Pans |
 | Wheel | Zooms |

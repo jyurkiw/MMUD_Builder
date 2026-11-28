@@ -3,7 +3,7 @@
 //! dug from any room, edited in the side panel, compiled into silvermere's content and
 //! installed into a silvermere checkout.
 //!
-//! cargo run -- --db <copy of silvermere.db> [--start 1/297] [--radius 8] [--project .]
+//! cargo run -- --db <copy of silvermere.db> [--start 1/297] [--radius 4] [--project .]
 //!               [--silvermere <a silvermere checkout>]
 //!
 //! Right-drag orbits, middle-drag (or shift + right-drag) pans, the wheel zooms, left-click
@@ -61,7 +61,7 @@ struct Args {
 fn args() -> Args {
     let mut db = None;
     let mut start = SILVERMERE_BANK;
-    let mut radius = 8;
+    let mut radius = 4;
     let mut project = PathBuf::from(".");
     let mut silvermere = None;
     let mut it = std::env::args().skip(1);
@@ -85,7 +85,7 @@ fn args() -> Args {
     }
     let Some(db) = db else {
         eprintln!(
-            "usage: mmud-builder --db <copy of silvermere.db> [--start 1/297] [--radius 8] \
+            "usage: mmud-builder --db <copy of silvermere.db> [--start 1/297] [--radius 4] \
              [--project .] [--silvermere <checkout>]"
         );
         std::process::exit(2);

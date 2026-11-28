@@ -200,6 +200,34 @@ pub fn ui(
             if level.is_some_and(|y| y != c.y) {
                 continue;
             }
+            // exits to other maps say where they go
+            if !s.edge
+                && let Some(room) = v.world.room(s.key)
+            {
+                for e in room.exits.iter().filter(|e| e.target.map != s.key.map) {
+                    let dir = layout::offset(e.dir).as_vec3();
+                    let dir = if dir == Vec3::ZERO {
+                        Vec3::Y
+                    } else {
+                        dir.normalize()
+                    };
+                    let at = cell_pos(c) + dir * 1.5 + Vec3::Y * 0.45;
+                    let Ok(p) = cam.world_to_viewport(cam_tf, at) else {
+                        continue;
+                    };
+                    painter.text(
+                        egui::pos2(p.x, p.y),
+                        egui::Align2::CENTER_BOTTOM,
+                        format!("to map {} ({})", e.target.map, e.target),
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+            // the walk's edge is a marker, not a room to read
+            if s.edge {
+                continue;
+            }
             let Ok(p) = cam.world_to_viewport(cam_tf, cell_pos(c) + Vec3::Y * 0.75) else {
                 continue;
             };
@@ -385,8 +413,8 @@ fn legend(ctx: &egui::Context, left: f32, top: f32) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.small("Right-drag orbit · middle or shift-right-drag pan · wheel zoom · F frames · Enter or double-click walks from the selection");
                 ui.small("Alt + arrows, Page Up / Page Down: move the selected room (pins it)");
-                ui.small("Cubes: blue normal, gold shop, red arena, green hotel, purple lair; darker = dark; glowing = the editor's rooms; grey balls = edge of the walk");
-                ui.small("Pipes: grey plain, yellow misfit, orange key/door, blue hidden/spell, green text/action, pink class/race/level, red guard, white stub = to another map; thin = one-way");
+                ui.small("Cubes: blue normal, gold shop, red arena, green hotel, purple lair; darker = dark; glowing = the editor's rooms; faint balls = the walk goes on (double-click to step there)");
+                ui.small("Pipes: grey plain, yellow misfit, orange key/door, blue hidden/spell, green text/action, pink class/race/level, red guard, white stub and ball = to another map (double-click to go); thin = one-way");
             });
         });
 }

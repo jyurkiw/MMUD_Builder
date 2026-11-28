@@ -26,6 +26,8 @@ pub struct Look {
     base: Color,
     /// One of the editor's rooms: it glows a little.
     ours: bool,
+    /// A marker that the walk goes on past here: drawn faint.
+    faint: bool,
 }
 
 pub fn room_color(r: &Room) -> Color {
@@ -150,41 +152,46 @@ pub fn rebuild(
     let links: Vec<Link> = pairs.into_values().collect();
 
     let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
-    let ball = meshes.add(Sphere::new(0.4));
-    let stub_ball = meshes.add(Sphere::new(0.22));
-    let mut spawn =
-        |commands: &mut Commands, sel: Sel, mesh: Handle<Mesh>, base: Color, tf: Transform| {
-            let mat = materials.add(StandardMaterial {
-                base_color: base,
-                alpha_mode: AlphaMode::Blend,
-                perceptual_roughness: 0.7,
-                ..default()
-            });
-            commands
-                .spawn((
-                    SceneItem,
-                    Pick(sel),
-                    Pickable::default(),
-                    Mesh3d(mesh),
-                    MeshMaterial3d(mat.clone()),
-                    Look {
-                        mat,
-                        base,
-                        ours: matches!(sel, Sel::Room(k) if is_ours(k)),
-                    },
-                    tf,
-                ))
-                .observe(on_click)
-                .observe(on_over)
-                .observe(on_out);
-        };
+    let ball = meshes.add(Sphere::new(0.28));
+    let stub_ball = meshes.add(Sphere::new(0.34));
+    let mut spawn = |commands: &mut Commands,
+                     sel: Sel,
+                     mesh: Handle<Mesh>,
+                     base: Color,
+                     faint: bool,
+                     tf: Transform| {
+        let mat = materials.add(StandardMaterial {
+            base_color: base,
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.7,
+            ..default()
+        });
+        commands
+            .spawn((
+                SceneItem,
+                Pick(sel),
+                Pickable::default(),
+                Mesh3d(mesh),
+                MeshMaterial3d(mat.clone()),
+                Look {
+                    mat,
+                    base,
+                    ours: matches!(sel, Sel::Room(k) if is_ours(k)),
+                    faint,
+                },
+                tf,
+            ))
+            .observe(on_click)
+            .observe(on_over)
+            .observe(on_out);
+    };
 
     for s in &shown {
         let (Some(room), Some(cell)) = (atlas.room(s.key), lay.pos.get(&s.key.room)) else {
             continue;
         };
         let (mesh, base) = if s.edge {
-            (ball.clone(), Color::srgb(0.35, 0.36, 0.40))
+            (ball.clone(), Color::srgb(0.55, 0.57, 0.62))
         } else {
             (cube.clone(), room_color(room))
         };
@@ -193,6 +200,7 @@ pub fn rebuild(
             Sel::Room(s.key),
             mesh,
             base,
+            s.edge,
             Transform::from_translation(cell_pos(*cell)),
         );
     }
@@ -212,6 +220,7 @@ pub fn rebuild(
             Sel::Link(i),
             meshes.add(Cylinder::new(radius, len)),
             kind_color(link_kind(&atlas, l), l.fits),
+            false,
             Transform::from_translation((a + b) / 2.0)
                 .with_rotation(Quat::from_rotation_arc(Vec3::Y, along / len)),
         );
@@ -238,6 +247,7 @@ pub fn rebuild(
             Sel::Away(k, i),
             stub.clone(),
             color,
+            false,
             Transform::from_translation(from + dir * 1.0)
                 .with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)),
         );
@@ -246,6 +256,7 @@ pub fn rebuild(
             Sel::Away(k, i),
             stub_ball.clone(),
             color,
+            false,
             Transform::from_translation(from + dir * 1.5),
         );
     }
@@ -282,10 +293,20 @@ fn on_click(
     }
     let Ok(p) = picks.get(ev.entity) else { return };
     v.selected = Some(p.0);
-    // a double click walks from a room
-    if ev.count >= 2
-        && let Sel::Room(k) = p.0
-    {
+    if ev.count < 2 {
+        return;
+    }
+    // a double click walks from a room, or through an exit to another map
+    let to = match p.0 {
+        Sel::Room(k) => Some(k),
+        Sel::Away(k, i) => v
+            .world
+            .room(k)
+            .and_then(|r| r.exits.get(i))
+            .map(|e| e.target),
+        Sel::Link(_) => None,
+    };
+    if let Some(k) = to {
         v.go(k);
         if let Some(p) = v.world_pos(k) {
             orbit.target = p;
@@ -327,7 +348,10 @@ pub fn style(
                     .any(|k| v.cell(*k).is_some_and(|c| c.y == y))
             }),
         });
-        let color = look.base.with_alpha(if on_level { 1.0 } else { 0.10 });
+        let alpha = if on_level { 1.0 } else { 0.10 };
+        let color = look
+            .base
+            .with_alpha(if look.faint { alpha * 0.35 } else { alpha });
         let emissive = if v.selected == Some(pick.0) {
             LinearRgba::rgb(0.9, 0.9, 0.9)
         } else if v.hovered == Some(pick.0) {
